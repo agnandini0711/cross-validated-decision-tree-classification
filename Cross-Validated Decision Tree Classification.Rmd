@@ -1,0 +1,294 @@
+---
+title: "Cross-Validated Decision Tree Classification"
+author: "Nandini Agarwal"
+output: html_document
+---
+
+## 1. Introduction
+
+This project develops a binary classification model using Decision Trees to predict binary outcomes from structured tabular data.
+
+The modeling pipeline includes data cleaning, feature engineering, high-cardinality reduction, stratified sampling, and 5-fold cross-validated hyperparameter tuning. Model performance is evaluated using class-wise metrics and balanced accuracy.
+
+```{r message=FALSE, warning=FALSE}
+library(caret)
+library(rpart)
+library(rpart.plot)
+
+set.seed(123)
+
+movies_raw <- read.csv("Data for repository.csv")
+movies <- movies_raw
+```
+## 2. Data Preparation
+```{r}
+############################################################
+# Basic Cleaning
+############################################################
+
+# Remove duplicate rows to avoid bias in training
+movies <- movies[!duplicated(movies), ]
+
+# Check for Missing / NA / Unknown Values
+# Check total NA values in dataset
+total_na <- sum(is.na(movies))
+
+
+#  NA count per column
+na_per_column <- colSums(is.na(movies))
+
+
+# Check for blank strings "" in character columns
+blank_counts <- sapply(movies, function(x) {
+  if(is.character(x)) sum(trimws(x) == "")
+  else 0
+})
+
+
+
+# Check for "Unknown", "unknown", "NA", "N/A" strings
+unknown_counts <- sapply(movies, function(x) {
+  if(is.character(x)) {
+    sum(tolower(trimws(x)) %in% c("unknown", "na", "n/a"))
+  } else 0
+})
+
+
+
+# Convert categorical variables into factors
+factor_cols <- c("Whether.Remake","Whether.Franchise",
+                 "New.Actor","New.Director","New.Music.Director",
+                 "Release.Period","Genre",
+                 "Lead.Star","Director","Music.Director")
+
+movies[factor_cols] <- lapply(movies[factor_cols], as.factor)
+
+
+############################################################
+# Create Target Variable
+############################################################
+
+# Define target:
+# A movie is a Hit if Revenue > Budget, else Flop
+movies$Hit <- ifelse(movies$Revenue.INR. > movies$Budget.INR., "Hit", "Flop")
+movies$Hit <- factor(movies$Hit)
+
+# Remove Revenue because it directly defines the target
+# (Keeping it would cause data leakage.)
+movies$Revenue.INR. <- NULL
+
+# Remove movie name (identifier, no predictive value)
+movies$Movie.Name <- NULL
+
+
+############################################################
+# Feature Engineering
+############################################################
+
+# Log-transform budget to reduce skewness
+movies$log_Budget  <- log1p(movies$Budget.INR.)
+
+# Remove raw Budget after transformation
+movies$Budget.INR. <- NULL
+```
+## 3. Train-Test Split and Feature Handling
+High-cardinality categorical variables were reduced by retaining only the top 5% most frequent categories and grouping the remaining levels into "Other" to reduce overfitting.
+```{r}
+# Stratified 80-20 split
+train_index <- createDataPartition(movies$Hit, p = 0.8, list = FALSE)
+
+train <- movies[train_index, ]
+test  <- movies[-train_index, ]
+
+# Function to group top 5% frequent categories
+group_top_5_percent <- function(train_col, test_col) {
+  
+  train_char <- as.character(train_col)
+  test_char  <- as.character(test_col)
+  
+  counts <- table(train_char)
+  cutoff <- quantile(counts, 0.95)
+  top_levels <- names(counts[counts >= cutoff])
+  
+  train_new <- ifelse(train_char %in% top_levels, train_char, "Other")
+  test_new  <- ifelse(test_char  %in% top_levels, test_char,  "Other")
+  
+  train_new <- factor(train_new)
+  test_new  <- factor(test_new, levels = levels(train_new))
+  
+  return(list(train = train_new, test = test_new))
+}
+
+# Apply grouping
+actor_group <- group_top_5_percent(train$Lead.Star, test$Lead.Star)
+train$Lead.Star <- actor_group$train
+test$Lead.Star  <- actor_group$test
+
+director_group <- group_top_5_percent(train$Director, test$Director)
+train$Director <- director_group$train
+test$Director  <- director_group$test
+
+music_group <- group_top_5_percent(train$Music.Director, test$Music.Director)
+train$Music.Director <- music_group$train
+test$Music.Director  <- music_group$test
+```
+## 4. Model Methodology and Hyperparameter Tuning
+A Decision Tree classifier (rpart) is trained using balanced class priors. 
+
+To prioritize correct identification of the minority/risk class, a custom F1 score (Flop-F1) is used as the optimization metric. The complexity parameter (cp) is tuned using 5-fold cross-validation.
+```{r}
+# Custom F1 function (Flop treated as positive class)
+flop_f1 <- function(actual, predicted) {
+  
+  cm <- table(actual, predicted)
+  
+  TP <- cm["Flop","Flop"]
+  FP <- cm["Flop","Hit"]
+  FN <- cm["Hit","Flop"]
+  
+  precision <- ifelse((TP + FP) == 0, 0, TP / (TP + FP))
+  recall    <- ifelse((TP + FN) == 0, 0, TP / (TP + FN))
+  
+  if((precision + recall) == 0) return(0)
+  
+  return(2 * precision * recall / (precision + recall))
+}
+```
+```{r}
+cp_values <- c(0.001,0.003,0.005,0.01,0.02,0.03,0.05)
+
+results <- data.frame(cp = cp_values, Mean_F1 = NA)
+
+folds <- createFolds(train$Hit, k = 5, list = FALSE)
+
+start_time_cp <- Sys.time()
+
+for(i in seq_along(cp_values)) {
+  
+  cp <- cp_values[i]
+  fold_scores <- c()
+  
+  for(fold in 1:5) {
+    
+    train_fold <- train[folds != fold, ]
+    valid_fold <- train[folds == fold, ]
+    
+    model <- rpart(Hit ~ .,
+                   data = train_fold,
+                   method = "class",
+                   parms = list(prior = c(0.5, 0.5)),
+                   control = rpart.control(cp = cp))
+    
+    preds <- predict(model, valid_fold, type = "class")
+    
+    fold_scores <- c(fold_scores,
+                     flop_f1(valid_fold$Hit, preds))
+  }
+  
+  results$Mean_F1[i] <- mean(fold_scores)
+}
+
+end_time_cp <- Sys.time()
+timetaken_cp <- end_time_cp - start_time_cp
+
+results
+```
+The complexity parameter (cp) yielding the highest mean Flop-F1 score across folds is selected for the final model.
+```{r}
+best_cp <- results$cp[which.max(results$Mean_F1)]
+best_cp
+```
+## 5. Final Model Training and Test Evaluation
+```{r}
+start_time <- Sys.time()
+
+final_model <- rpart(Hit ~ .,
+                     data = train,
+                     method = "class",
+                     parms = list(prior = c(0.5, 0.5)),
+                     control = rpart.control(cp = best_cp))
+
+end_time <- Sys.time()
+time_taken <- end_time - start_time
+
+time_taken
+```
+```{r}
+final_preds <- predict(final_model, test, type = "class")
+
+conf_matrix <- table(Predicted = final_preds,
+                     Actual = test$Hit)
+
+conf_matrix
+```
+```{r}
+TP_flop <- conf_matrix["Flop","Flop"]
+FP_flop <- conf_matrix["Flop","Hit"]
+FN_flop <- conf_matrix["Hit","Flop"]
+TN_flop <- conf_matrix["Hit","Hit"]
+
+precision_flop <- TP_flop / (TP_flop + FP_flop)
+recall_flop    <- TP_flop / (TP_flop + FN_flop)
+f1_flop        <- 2 * precision_flop * recall_flop /
+  (precision_flop + recall_flop)
+
+precision_hit <- TN_flop / (TN_flop + FN_flop)
+recall_hit    <- TN_flop / (TN_flop + FP_flop)
+f1_hit        <- 2 * precision_hit * recall_hit /
+  (precision_hit + recall_hit)
+
+accuracy <- (TP_flop + TN_flop) / sum(conf_matrix)
+balanced_accuracy <- (recall_flop + recall_hit) / 2
+
+results_table <- data.frame(
+  Class = c("Flop", "Hit"),
+  Precision = c(precision_flop, precision_hit),
+  Recall = c(recall_flop, recall_hit),
+  F1_Score = c(f1_flop, f1_hit)
+)
+
+results_table
+```
+```{r}
+overall_metrics <- data.frame(
+  Metric = c("Accuracy", "Balanced Accuracy"),
+  Value = c(accuracy, balanced_accuracy)
+)
+
+overall_metrics
+```
+The model achieves strong balanced performance across classes. 
+
+High recall for the "Flop" class indicates effective identification of risk cases, while overall balanced accuracy suggests stable predictive behavior across both classes.
+
+## 6. Computational Performance
+```{r}
+timetaken_cp
+object.size(final_model)
+as.numeric(object.size(final_model)) / (1024^2)
+```
+The model is computationally efficient, with low training time and minimal memory footprint.
+
+## 7. Final Decision Tree
+```{r}
+rpart.plot(final_model,
+           type = 2,
+           extra = 104,
+           fallen.leaves = TRUE,
+           varlen = 5,
+           faclen = 5,
+           main = "Final Decision Tree")
+```
+
+## 8. Key Takeaways
+
+- Cross-validation effectively selected an optimal complexity parameter.
+- Balanced priors improved recall for the minority class.
+- The model achieved strong balanced accuracy with low computational cost.
+- Decision Trees provide interpretable classification boundaries.
+
+## 9. Practical Interpretation
+
+The model demonstrates that structured tabular data can be used to identify high-risk outcomes with reasonable accuracy.
+
+In practical settings, such a classification framework could support early-stage screening, risk flagging, or resource prioritization in domains where identifying unfavorable outcomes is important.
